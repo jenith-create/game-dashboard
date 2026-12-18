@@ -8,23 +8,35 @@
   canvas { max-width: 100%; height: auto; background: #fff; border: 2px solid #333; }
   button, input { font-size: 16px; padding: 8px 12px; margin: 4px; }
   #info { font-size: 18px; min-height: 28px; }
+  #videos { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 8px 0; }
+  .tile { position: relative; width: 160px; }
+  .tile video { width: 100%; border-radius: 8px; background: #000; border: 3px solid #999; display: block; }
+  .tile span { position: absolute; left: 6px; bottom: 6px; color: #fff; background: #0008; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
 </style>
 </head>
 <body>
   <h1>Ludo</h1>
   <div>
-    <button id="create">Create room</button>
-    <input id="code" placeholder="Room code" size="6" />
-    <button id="join">Join</button>
+    <button id="cam">Enable camera 📷</button>
+  </div>
+  <div>
+    <button id="create" disabled>Create room</button>
+    <input id="code" placeholder="Room code" size="6" disabled />
+    <button id="join" disabled>Join</button>
   </div>
   <p id="status"></p>
+  <div id="videos"></div>
   <button id="start">Start game</button>
   <button id="roll" disabled>Roll dice 🎲</button>
+  <button id="testFilter">Test filter 😈</button>
   <p id="info"></p>
   <canvas id="board" width="600" height="600"></canvas>
 
 <script src="/socket.io/socket.io.js"></script>
-<script>
+
+<script type="module">
+    
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
 const socket = io();
 const $ = (id) => document.getElementById(id);
 const S = 40; // cell size in px
@@ -33,7 +45,6 @@ const NAMES = ["red", "green", "yellow", "blue"];
 const START = [0, 13, 26, 39];
 const SAFE = [0, 8, 13, 21, 26, 34, 39, 47];
 
-// the 52 shared track squares, as [col,row]
 const TRACK = [
   [1,6],[2,6],[3,6],[4,6],[5,6],
   [6,5],[6,4],[6,3],[6,2],[6,1],[6,0],
@@ -48,14 +59,12 @@ const TRACK = [
   [5,8],[4,8],[3,8],[2,8],[1,8],[0,8],
   [0,7],[0,6],
 ];
-// home column per seat (last cell = finished, drawn in the centre)
 const HOME = [
   [[1,7],[2,7],[3,7],[4,7],[5,7],[6,7]],
   [[7,1],[7,2],[7,3],[7,4],[7,5],[7,6]],
   [[13,7],[12,7],[11,7],[10,7],[9,7],[8,7]],
   [[7,13],[7,12],[7,11],[7,10],[7,9],[7,8]],
 ];
-// token slots inside each base (centre points, in cell units)
 const BASE = [
   [[1.5,1.5],[3.5,1.5],[1.5,3.5],[3.5,3.5]],
   [[10.5,1.5],[12.5,1.5],[10.5,3.5],[12.5,3.5]],
@@ -64,8 +73,9 @@ const BASE = [
 ];
 
 const ctx = $("board").getContext("2d");
-let currentCode = "", game = null, hitboxes = [];
+let currentCode = "", game = null, hitboxes = [], lastPlayers = [];
 
+/* ---------------- BOARD DRAWING ---------------- */
 function tokenXY(seat, rel, i) {
   if (rel === -1) return BASE[seat][i];
   if (rel <= 50) {
@@ -75,7 +85,6 @@ function tokenXY(seat, rel, i) {
   const [c, r] = HOME[seat][rel - 51];
   return [c + 0.5, r + 0.5];
 }
-
 function cell(c, r, fill) {
   ctx.fillStyle = fill;
   ctx.fillRect(c * S, r * S, S, S);
@@ -83,7 +92,6 @@ function cell(c, r, fill) {
   ctx.lineWidth = 1;
   ctx.strokeRect(c * S, r * S, S, S);
 }
-
 function tri(a, b, c, color) {
   ctx.beginPath();
   ctx.moveTo(a[0] * S, a[1] * S);
@@ -93,7 +101,6 @@ function tri(a, b, c, color) {
   ctx.fillStyle = color; ctx.fill();
   ctx.strokeStyle = "#333"; ctx.lineWidth = 1; ctx.stroke();
 }
-
 function drawBoard() {
   ctx.clearRect(0, 0, 600, 600);
   [[0,0],[9,0],[9,9],[0,9]].forEach(([c, r], s) => {
@@ -125,7 +132,6 @@ function drawBoard() {
   tri([9,6], [9,9], [7.5,7.5], COL[2]);
   tri([6,9], [9,9], [7.5,7.5], COL[3]);
 }
-
 function drawTokens() {
   hitboxes = [];
   if (!game) return;
@@ -137,7 +143,7 @@ function drawTokens() {
       const key = x + "," + y;
       const n = seen[key] || 0;
       seen[key] = n + 1;
-      if (rel !== -1) { x += n * 0.18; y -= n * 0.18; } // stagger stacked tokens
+      if (rel !== -1) { x += n * 0.18; y -= n * 0.18; }
       const mine = p.id === socket.id;
       const canMove = game.status === "playing" && myTurn && mine && game.validMoves.includes(i);
 
@@ -162,7 +168,6 @@ function drawTokens() {
     });
   });
 }
-
 function updateUI() {
   drawBoard();
   drawTokens();
@@ -182,6 +187,243 @@ function updateUI() {
   $("roll").disabled = !(game.status === "playing" && myTurn && game.dice === null);
 }
 
+/* ---------------- VIDEO (WebRTC) ---------------- */
+const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const peers = {};    // socketId -> RTCPeerConnection
+const pending = {};  // socketId -> ICE candidates that arrived early
+let localStream = null;
+
+function addTile(id, stream, isLocal) {
+  let tile = document.getElementById("tile-" + id);
+  if (!tile) {
+    tile = document.createElement("div");
+    tile.className = "tile";
+    tile.id = "tile-" + id;
+    tile.innerHTML = '<video autoplay playsinline></video><span></span>';
+    $("videos").appendChild(tile);
+  }
+  const v = tile.querySelector("video");
+  v.srcObject = stream;
+  v.muted = isLocal; // never play your own mic back to yourself
+  labelTiles();
+}
+function labelTiles() {
+  lastPlayers.forEach((id, seat) => {
+    const tile = document.getElementById("tile-" + id);
+    if (!tile) return;
+    tile.querySelector("span").textContent = NAMES[seat] + (id === socket.id ? " (you)" : "");
+    tile.querySelector("video").style.borderColor = COL[seat];
+  });
+}
+function createPeer(id, initiator) {
+  const pc = new RTCPeerConnection(ICE);
+  peers[id] = pc;
+  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  pc.onicecandidate = (e) => {
+    if (e.candidate) socket.emit("signal", { to: id, data: { candidate: e.candidate } });
+  };
+  pc.ontrack = (e) => addTile(id, e.streams[0], false);
+  if (initiator) {
+    pc.createOffer()
+      .then((o) => pc.setLocalDescription(o))
+      .then(() => socket.emit("signal", { to: id, data: { sdp: pc.localDescription } }));
+  }
+  return pc;
+}
+function removePeer(id) {
+  if (peers[id]) peers[id].close();
+  delete peers[id];
+  delete pending[id];
+  const tile = document.getElementById("tile-" + id);
+  if (tile) tile.remove();
+}
+function syncPeers(players) {
+  if (!localStream) return;
+  players.forEach((id) => {
+    // the player with the larger id starts the call, so only one side makes the offer
+    if (id !== socket.id && !peers[id] && socket.id > id) createPeer(id, true);
+  });
+  Object.keys(peers).forEach((id) => { if (!players.includes(id)) removePeer(id); });
+}
+socket.on("signal", async ({ from, data }) => {
+  if (!localStream) return;
+  let pc = peers[from] || createPeer(from, false);
+  if (data.sdp) {
+    await pc.setRemoteDescription(data.sdp);
+    (pending[from] || []).forEach((c) => pc.addIceCandidate(c).catch(() => {}));
+    pending[from] = [];
+    if (data.sdp.type === "offer") {
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit("signal", { to: from, data: { sdp: pc.localDescription } });
+    }
+  } else if (data.candidate) {
+    if (pc.remoteDescription) pc.addIceCandidate(data.candidate).catch(() => {});
+    else (pending[from] = pending[from] || []).push(data.candidate);
+  }
+});
+/* ---------------- FACE FILTERS ---------------- */
+const camVideo = document.createElement("video");
+camVideo.playsInline = true;
+camVideo.muted = true;
+const fc = document.createElement("canvas"); // the canvas we send as our video
+const fctx = fc.getContext("2d");
+let landmarker = null, filterUntil = 0, filterType = 0, lastTs = -1;
+
+async function loadLandmarker() {
+  const files = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  const model =
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+  const make = (delegate) =>
+    FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: model, delegate },
+      runningMode: "VIDEO",
+      numFaces: 1,
+    });
+  try { landmarker = await make("GPU"); }
+  catch { landmarker = await make("CPU"); }
+}
+
+function circle(x, y, r, fill) {
+  fctx.beginPath();
+  fctx.arc(x, y, r, 0, Math.PI * 2);
+  fctx.fillStyle = fill;
+  fctx.fill();
+}
+
+function drawFilter(lm) {
+  const W = fc.width, H = fc.height;
+  const P = (i) => ({ x: lm[i].x * W, y: lm[i].y * H });
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const cl = P(234), cr = P(454), top = P(10), nose = P(1), lip = P(0);
+  const eyeL = mid(P(33), P(133)), eyeR = mid(P(362), P(263));
+  const fw = Math.hypot(cr.x - cl.x, cr.y - cl.y);          // face width
+  const angle = Math.atan2(eyeR.y - eyeL.y, eyeR.x - eyeL.x); // head tilt
+
+  fctx.save();
+  if (filterType === 0) {
+    // clown: red nose + pink cheeks
+    [P(50), P(280)].forEach((c) => circle(c.x, c.y, fw * 0.09, "rgba(255,105,180,0.55)"));
+    circle(nose.x, nose.y, fw * 0.11, "#e53935");
+    circle(nose.x - fw * 0.03, nose.y - fw * 0.03, fw * 0.03, "rgba(255,255,255,0.7)");
+  } else if (filterType === 1) {
+    // big glasses + mustache
+    fctx.lineWidth = fw * 0.035;
+    fctx.strokeStyle = "#111";
+    [eyeL, eyeR].forEach((e) => {
+      fctx.beginPath();
+      fctx.arc(e.x, e.y, fw * 0.16, 0, Math.PI * 2);
+      fctx.fillStyle = "rgba(255,255,255,0.25)";
+      fctx.fill();
+      fctx.stroke();
+    });
+    const dx = Math.cos(angle) * fw * 0.16, dy = Math.sin(angle) * fw * 0.16;
+    fctx.beginPath();
+    fctx.moveTo(eyeL.x + dx, eyeL.y + dy);
+    fctx.lineTo(eyeR.x - dx, eyeR.y - dy);
+    fctx.stroke();
+    fctx.translate(lip.x, lip.y - fw * 0.04);
+    fctx.rotate(angle);
+    fctx.fillStyle = "#3b2314";
+    for (const s of [-1, 1]) {
+      fctx.beginPath();
+      fctx.ellipse(s * fw * 0.09, 0, fw * 0.1, fw * 0.04, s * -0.25, 0, Math.PI * 2);
+      fctx.fill();
+    }
+  } else {
+    // gold crown + LOSER text on the forehead
+    fctx.save();
+    fctx.translate(top.x, top.y - fw * 0.02);
+    fctx.rotate(angle);
+    const w = fw * 0.9, h = fw * 0.45;
+    fctx.beginPath();
+    fctx.moveTo(-w / 2, 0);
+    fctx.lineTo(-w / 2, -h * 0.7);
+    fctx.lineTo(-w / 4, -h * 0.35);
+    fctx.lineTo(0, -h);
+    fctx.lineTo(w / 4, -h * 0.35);
+    fctx.lineTo(w / 2, -h * 0.7);
+    fctx.lineTo(w / 2, 0);
+    fctx.closePath();
+    fctx.fillStyle = "#ffc107";
+    fctx.fill();
+    fctx.lineWidth = fw * 0.02;
+    fctx.strokeStyle = "#7a5a00";
+    fctx.stroke();
+    fctx.restore();
+
+    fctx.translate(top.x, top.y + fw * 0.14);
+    fctx.rotate(angle);
+    fctx.font = "bold " + fw * 0.2 + "px sans-serif";
+    fctx.textAlign = "center";
+    fctx.textBaseline = "middle";
+    fctx.lineWidth = fw * 0.03;
+    fctx.strokeStyle = "#000";
+    fctx.strokeText("LOSER", 0, 0);
+    fctx.fillStyle = "#fff";
+    fctx.fillText("LOSER", 0, 0);
+  }
+  fctx.restore();
+}
+
+function frameLoop() {
+  if (camVideo.readyState >= 2) {
+    fctx.drawImage(camVideo, 0, 0, fc.width, fc.height);
+    // only run face tracking while a filter is active (saves CPU)
+    if (landmarker && Date.now() < filterUntil) {
+      const ts = performance.now();
+      if (ts !== lastTs) {
+        lastTs = ts;
+        const res = landmarker.detectForVideo(camVideo, ts);
+        if (res.faceLandmarks.length) drawFilter(res.faceLandmarks[0]);
+      }
+    }
+  }
+  requestAnimationFrame(frameLoop);
+}
+
+function startFilter(ms) {
+  filterType = Math.floor(Math.random() * 3);
+  filterUntil = Date.now() + ms;
+}
+$("testFilter").onclick = () => startFilter(8000);
+socket.on("gameOver", ({ loser }) => {
+  if (loser === socket.id) startFilter(15000);
+});
+$("cam").onclick = async () => {
+  let raw;
+  try {
+    raw = await navigator.mediaDevices.getUserMedia({
+      video: { width: 320, height: 240 },
+      audio: true,
+    });
+  } catch (err) {
+    $("status").textContent = "Camera error: " + err.message;
+    return;
+  }
+  camVideo.srcObject = raw;
+  await camVideo.play();
+  fc.width = camVideo.videoWidth || 320;
+  fc.height = camVideo.videoHeight || 240;
+
+  const out = fc.captureStream(30);            // processed video
+  raw.getAudioTracks().forEach((t) => out.addTrack(t)); // original mic audio
+  localStream = out;
+  frameLoop();
+
+  addTile(socket.id, localStream, true);
+  $("cam").disabled = true;
+  $("create").disabled = false;
+  $("join").disabled = false;
+  $("code").disabled = false;
+  $("status").textContent = "Camera ready (loading face filters...). Create or join a room.";
+  loadLandmarker()
+    .then(() => ($("status").textContent = "Camera and filters ready. Create or join a room."))
+    .catch((e) => ($("status").textContent = "Filter model failed to load: " + e.message));
+};
+/* ---------------- ROOM + GAME EVENTS ---------------- */
 $("create").onclick = () => socket.emit("createRoom");
 $("join").onclick = () => socket.emit("joinRoom", $("code").value.toUpperCase());
 $("start").onclick = () => socket.emit("startGame", currentCode);
@@ -203,9 +445,12 @@ $("board").addEventListener("click", (e) => {
 
 socket.on("roomJoined", ({ code, players }) => {
   currentCode = code;
+  lastPlayers = players;
   const seat = players.indexOf(socket.id);
   $("status").textContent =
     "Room: " + code + " | Players: " + players.length + " | You are " + NAMES[seat];
+  labelTiles();
+  syncPeers(players);
 });
 socket.on("errorMsg", (m) => ($("info").textContent = "Error: " + m));
 socket.on("gameState", (g) => { game = g; updateUI(); });

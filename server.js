@@ -42,6 +42,13 @@ io.on("connection", (socket) => {
     socket.join(code);
     io.to(code).emit("roomJoined", { code, players: room.players });
   });
+    socket.on("signal", ({ to, data }) => {
+    // only relay between players who share a room
+    const shared = [...socket.rooms].some(
+      (r) => r !== socket.id && io.sockets.adapter.rooms.get(r)?.has(to)
+    );
+    if (shared) io.to(to).emit("signal", { from: socket.id, data });
+  });
 
   socket.on("startGame", (code) => {
     const room = rooms[code];

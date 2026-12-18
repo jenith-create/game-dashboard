@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ludo</title>
+<style>
+  body { font-family: system-ui, sans-serif; text-align: center; margin: 0; padding: 12px; background: #f4f4f4; }
+  canvas { max-width: 100%; height: auto; background: #fff; border: 2px solid #333; }
+  button, input { font-size: 16px; padding: 8px 12px; margin: 4px; }
+  #info { font-size: 18px; min-height: 28px; }
+</style>
+</head>
+<body>
+  <h1>Ludo</h1>
+  <div>
+    <button id="create">Create room</button>
+    <input id="code" placeholder="Room code" size="6" />
+    <button id="join">Join</button>
+  </div>
+  <p id="status"></p>
+  <button id="start">Start game</button>
+  <button id="roll" disabled>Roll dice 🎲</button>
+  <p id="info"></p>
+  <canvas id="board" width="600" height="600"></canvas>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const $ = (id) => document.getElementById(id);
+const S = 40; // cell size in px
+const COL = ["#e53935", "#43a047", "#fdd835", "#1e88e5"];
+const NAMES = ["red", "green", "yellow", "blue"];
+const START = [0, 13, 26, 39];
+const SAFE = [0, 8, 13, 21, 26, 34, 39, 47];
+
+// the 52 shared track squares, as [col,row]
+const TRACK = [
+  [1,6],[2,6],[3,6],[4,6],[5,6],
+  [6,5],[6,4],[6,3],[6,2],[6,1],[6,0],
+  [7,0],[8,0],
+  [8,1],[8,2],[8,3],[8,4],[8,5],
+  [9,6],[10,6],[11,6],[12,6],[13,6],[14,6],
+  [14,7],[14,8],
+  [13,8],[12,8],[11,8],[10,8],[9,8],
+  [8,9],[8,10],[8,11],[8,12],[8,13],[8,14],
+  [7,14],[6,14],
+  [6,13],[6,12],[6,11],[6,10],[6,9],
+  [5,8],[4,8],[3,8],[2,8],[1,8],[0,8],
+  [0,7],[0,6],
+];
+// home column per seat (last cell = finished, drawn in the centre)
+const HOME = [
+  [[1,7],[2,7],[3,7],[4,7],[5,7],[6,7]],
+  [[7,1],[7,2],[7,3],[7,4],[7,5],[7,6]],
+  [[13,7],[12,7],[11,7],[10,7],[9,7],[8,7]],
+  [[7,13],[7,12],[7,11],[7,10],[7,9],[7,8]],
+];
+// token slots inside each base (centre points, in cell units)
+const BASE = [
+  [[1.5,1.5],[3.5,1.5],[1.5,3.5],[3.5,3.5]],
+  [[10.5,1.5],[12.5,1.5],[10.5,3.5],[12.5,3.5]],
+  [[10.5,10.5],[12.5,10.5],[10.5,12.5],[12.5,12.5]],
+  [[1.5,10.5],[3.5,10.5],[1.5,12.5],[3.5,12.5]],
+];
+
+const ctx = $("board").getContext("2d");
+let currentCode = "", game = null, hitboxes = [];
+
+function tokenXY(seat, rel, i) {
+  if (rel === -1) return BASE[seat][i];
+  if (rel <= 50) {
+    const [c, r] = TRACK[(START[seat] + rel) % 52];
+    return [c + 0.5, r + 0.5];
+  }
+  const [c, r] = HOME[seat][rel - 51];
+  return [c + 0.5, r + 0.5];
+}
+
+function cell(c, r, fill) {
+  ctx.fillStyle = fill;
+  ctx.fillRect(c * S, r * S, S, S);
+  ctx.strokeStyle = "#333";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(c * S, r * S, S, S);
+}
+
+function tri(a, b, c, color) {
+  ctx.beginPath();
+  ctx.moveTo(a[0] * S, a[1] * S);
+  ctx.lineTo(b[0] * S, b[1] * S);
+  ctx.lineTo(c[0] * S, c[1] * S);
+  ctx.closePath();
+  ctx.fillStyle = color; ctx.fill();
+  ctx.strokeStyle = "#333"; ctx.lineWidth = 1; ctx.stroke();
+}
+
+function drawBoard() {
+  ctx.clearRect(0, 0, 600, 600);
+  [[0,0],[9,0],[9,9],[0,9]].forEach(([c, r], s) => {
+    ctx.fillStyle = COL[s];
+    ctx.fillRect(c * S, r * S, 6 * S, 6 * S);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect((c + 1) * S, (r + 1) * S, 4 * S, 4 * S);
+  });
+  BASE.forEach((slots, s) => slots.forEach(([x, y]) => {
+    ctx.beginPath();
+    ctx.arc(x * S, y * S, 0.45 * S, 0, Math.PI * 2);
+    ctx.fillStyle = COL[s] + "55";
+    ctx.fill();
+  }));
+  TRACK.forEach(([c, r], i) => {
+    const si = START.indexOf(i);
+    cell(c, r, si >= 0 ? COL[si] : "#fff");
+    if (SAFE.includes(i) && si < 0) {
+      ctx.fillStyle = "#888";
+      ctx.font = "22px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("★", c * S + S / 2, r * S + S / 2);
+    }
+  });
+  HOME.forEach((cells, s) => cells.slice(0, 5).forEach(([c, r]) => cell(c, r, COL[s])));
+  tri([6,6], [6,9], [7.5,7.5], COL[0]);
+  tri([6,6], [9,6], [7.5,7.5], COL[1]);
+  tri([9,6], [9,9], [7.5,7.5], COL[2]);
+  tri([6,9], [9,9], [7.5,7.5], COL[3]);
+}
+
+function drawTokens() {
+  hitboxes = [];
+  if (!game) return;
+  const myTurn = game.players[game.turn].id === socket.id;
+  const seen = {};
+  game.players.forEach((p) => {
+    p.tokens.forEach((rel, i) => {
+      let [x, y] = tokenXY(p.seat, rel, i);
+      const key = x + "," + y;
+      const n = seen[key] || 0;
+      seen[key] = n + 1;
+      if (rel !== -1) { x += n * 0.18; y -= n * 0.18; } // stagger stacked tokens
+      const mine = p.id === socket.id;
+      const canMove = game.status === "playing" && myTurn && mine && game.validMoves.includes(i);
+
+      ctx.save();
+      if (canMove) { ctx.shadowColor = "#000"; ctx.shadowBlur = 14; }
+      ctx.beginPath();
+      ctx.arc(x * S, y * S, 0.34 * S, 0, Math.PI * 2);
+      ctx.fillStyle = COL[p.seat];
+      ctx.fill();
+      ctx.lineWidth = canMove ? 4 : 2;
+      ctx.strokeStyle = canMove ? "#000" : "#222";
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = "#000";
+      ctx.font = "bold 14px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(i + 1, x * S, y * S);
+
+      if (mine) hitboxes.push({ x: x * S, y: y * S, i, canMove });
+    });
+  });
+}
+
+function updateUI() {
+  drawBoard();
+  drawTokens();
+  if (!game) return;
+  const cur = game.players[game.turn];
+  const myTurn = cur.id === socket.id;
+  const name = (id) => NAMES[game.players.find((p) => p.id === id).seat];
+  let t = "";
+  if (game.status === "finished") {
+    t = "🏆 Winner: " + name(game.winner) + " | 😈 Loser: " + name(game.loser);
+  } else {
+    t = "Turn: " + NAMES[cur.seat] + (myTurn ? " (YOU)" : "");
+    if (game.lastRoll) t += " — " + name(game.lastRoll.by) + " rolled " + game.lastRoll.value;
+    if (myTurn && game.dice !== null) t += " — click a glowing token";
+  }
+  $("info").textContent = t;
+  $("roll").disabled = !(game.status === "playing" && myTurn && game.dice === null);
+}
+
+$("create").onclick = () => socket.emit("createRoom");
+$("join").onclick = () => socket.emit("joinRoom", $("code").value.toUpperCase());
+$("start").onclick = () => socket.emit("startGame", currentCode);
+$("roll").onclick = () => socket.emit("rollDice", currentCode);
+
+$("board").addEventListener("click", (e) => {
+  const rect = e.target.getBoundingClientRect();
+  const k = 600 / rect.width;
+  const mx = (e.clientX - rect.left) * k;
+  const my = (e.clientY - rect.top) * k;
+  for (let j = hitboxes.length - 1; j >= 0; j--) {
+    const h = hitboxes[j];
+    if (h.canMove && Math.hypot(mx - h.x, my - h.y) < 0.4 * S) {
+      socket.emit("moveToken", { code: currentCode, tokenIndex: h.i });
+      break;
+    }
+  }
+});
+
+socket.on("roomJoined", ({ code, players }) => {
+  currentCode = code;
+  const seat = players.indexOf(socket.id);
+  $("status").textContent =
+    "Room: " + code + " | Players: " + players.length + " | You are " + NAMES[seat];
+});
+socket.on("errorMsg", (m) => ($("info").textContent = "Error: " + m));
+socket.on("gameState", (g) => { game = g; updateUI(); });
+
+drawBoard();
+</script>
+</body>
+</html>
